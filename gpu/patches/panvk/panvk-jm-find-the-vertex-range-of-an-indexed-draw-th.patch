@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:42:00 -0600
+Subject: [PATCH] panvk/jm: find the vertex range of an indexed draw that no
+ attribute bounds
+
+A direct indexed draw whose index buffer the CPU may not read shades the vertices the bound
+attribute buffers can hold. With no per-vertex attribute it took index_count for that, so a vertex
+shader that fetches its vertices itself lost every vertex past it: a draw out of the middle of a
+shared index buffer drew triangles to vertices that were never shaded. The GPU scans the indices
+of such a draw instead, as it does for a draw out of a big vertex buffer.
+
+Seen on a Mali-G52 under iDroid (macOS), where parts of the Dock's icons were drawn as a fan to
+the corner of the screen.
+
+Upstream-Status: Pending
+Signed-off-by: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+---
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index a5fb0ab01c50f2e13ffe63b31065e8cc482984e0..7e8e271304e535bf12e5d3c35e8971cdccb3f8f2 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -3040,7 +3040,8 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+ 
+ static uint32_t
+ direct_indexed_vertex_range(struct panvk_cmd_buffer *cmdbuf,
+-                            uint32_t index_count, int32_t vertex_offset)
++                            uint32_t index_count, int32_t vertex_offset,
++                            bool *bounded_out)
+ {
+    const struct vk_vertex_input_state *vi =
+       cmdbuf->vk.dynamic_graphics_state.vi;
+@@ -3068,10 +3069,10 @@ direct_indexed_vertex_range(struct panvk_cmd_buffer *cmdbuf,
+       bounded = true;
+    }
+ 
+-   /* No per-vertex attribute bound: nothing constrains the indices, and the only per-vertex input
+-    * left is gl_VertexIndex. index_count is the best available guess and is exact whenever the
+-    * indices are a permutation of [0, index_count), which is the shape this case takes in
+-    * practice (fullscreen passes and generated geometry). */
++   /* No per-vertex attribute bound: nothing constrains the indices. A shader that fetches its
++    * vertices itself may index far past index_count (a draw out of the middle of a shared index
++    * buffer), so the caller has the GPU find the range. */
++   *bounded_out = bounded;
+    if (!bounded)
+       return index_count;
+ 
+@@ -3212,8 +3213,9 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+       return;
+    }
+ 
++   bool bounded;
+    const uint32_t vertex_range =
+-      direct_indexed_vertex_range(cmdbuf, indexCount, vertexOffset);
++      direct_indexed_vertex_range(cmdbuf, indexCount, vertexOffset, &bounded);
+ 
+    /* That bound is every vertex the bound buffers can address, which is a disaster for a draw
+     * that indexes a small part of a large shared vertex buffer: measured in Minecraft (every chunk
+@@ -3222,7 +3224,8 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+     * PANVK_DIRECT_INDEXED_MAX_RANGE, and when the draw plainly uses far less, the GPU finds the
+     * real [min, max] index first, through the same scan and helper an indexed indirect draw uses
+     * (which is what upstream does for every indexed draw), from a command written here. */
+-   if (vertex_range > PANVK_DIRECT_INDEXED_MAX_RANGE && vertex_range / 4 > indexCount) {
++   if (!bounded ||
++       (vertex_range > PANVK_DIRECT_INDEXED_MAX_RANGE && vertex_range / 4 > indexCount)) {
+       struct pan_ptr c =
+          panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+       if (c.gpu) {
