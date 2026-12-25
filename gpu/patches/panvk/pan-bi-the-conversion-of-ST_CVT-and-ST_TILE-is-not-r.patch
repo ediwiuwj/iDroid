@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:34:34 -0600
+Subject: [PATCH] pan/bi: the conversion of ST_CVT and ST_TILE is not read from
+ a passthrough
+
+The stored value is their first source, so the descriptor is the fourth and not the third, as it
+is of the loads. One computed in the same tuple was encoded as a passthrough, which the hardware
+refuses with INSTR_INVALID_ENC (seen on a Mali-G52).
+
+Upstream-Status: Pending
+Signed-off-by: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+---
+ src/panfrost/compiler/bifrost/bifrost/bi_schedule.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+index 6593d10a3fe40b572154ee3c53d63a0de4c97670..78eace94e2b0081bb092bd984e87e975731f38e8 100644
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -806,11 +806,13 @@ bi_reads_t(bi_instr *ins, unsigned src)
+    switch (ins->op) {
+    case BI_OPCODE_LD_CVT:
+    case BI_OPCODE_LD_TILE:
+-   case BI_OPCODE_ST_CVT:
+-   case BI_OPCODE_ST_TILE:
+    case BI_OPCODE_TEXC:
+    case BI_OPCODE_TEXC_DUAL:
+       return src != 2;
++   /* The stored value comes first */
++   case BI_OPCODE_ST_CVT:
++   case BI_OPCODE_ST_TILE:
++      return src != 2 && src != 3;
+    case BI_OPCODE_BLEND:
+       return src != 2 && src != 3;
+ 

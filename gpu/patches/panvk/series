@@ -1,2 +1,3 @@
 kbase-limit-command-stream-waits-to-reported-scorebo.patch
-bifrost-update-after-bind.patch
+pan-bi-the-conversion-of-ST_CVT-and-ST_TILE-is-not-r.patch
+panvk-bifrost-update-after-bind-for-textures-sampler.patch

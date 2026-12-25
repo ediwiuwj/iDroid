@@ -21,11 +21,11 @@ Signed-off-by: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
  .../vulkan/panvk_descriptor_set_layout.h      |  28 ++
  src/panfrost/vulkan/panvk_shader.h            |   9 +
  src/panfrost/vulkan/panvk_vX_cmd_desc_state.c |  29 +-
- src/panfrost/vulkan/panvk_vX_descriptor_set.c |  10 +
+ src/panfrost/vulkan/panvk_vX_descriptor_set.c |  26 ++
  .../vulkan/panvk_vX_nir_lower_descriptors.c   | 335 ++++++++++++++++++
  .../vulkan/panvk_vX_physical_device.c         |  39 +-
  src/panfrost/vulkan/panvk_vX_shader.c         |  16 +-
- 7 files changed, 448 insertions(+), 18 deletions(-)
+ 7 files changed, 464 insertions(+), 18 deletions(-)
 
 diff --git a/src/panfrost/vulkan/panvk_descriptor_set_layout.h b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
 index e59c89e2d3e64dd1565bcab8c6f750dd33d7d1dc..b267c9cedf4cb2c53dde0dbcec62feb2493c7278 100644
@@ -142,7 +142,7 @@ index 8204f5e2eede7ab3eed4ad7811540c4fd89d865e..ed5242e7a79be0f8380df8b1639127f8
  }
  #else
 diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
-index f20437943c93b40aee7af088850f9c0ef6ac5062..0c689242aeae7922df0a5f66c740647975fee513 100644
+index f20437943c93b40aee7af088850f9c0ef6ac5062..59b51ea1411e1f5e4e2ccfa0a3c63d12b6c7ed0d 100644
 --- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
 +++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
 @@ -100,6 +100,16 @@ write_nulldesc_v7(struct panvk_descriptor_set *set, uint32_t binding, uint32_t e
@@ -162,6 +162,29 @@ index f20437943c93b40aee7af088850f9c0ef6ac5062..0c689242aeae7922df0a5f66c7406479
     switch (type) {
     case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+@@ -646,6 +656,22 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
+    for (uint32_t b = 0; b < layout->binding_count; ++b) {
+       if (layout->bindings[b].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+          panvk_init_iub(set, b, variable_count);
++
++#if PAN_ARCH < 9
++      /* The first entry of a direct sampler table is the sampler of the
++       * texture instructions that take none, so it is always a valid one. */
++      if (layout->bindings[b].type == VK_DESCRIPTOR_TYPE_SAMPLER &&
++          panvk_bifrost_desc_is_direct(&layout->bindings[b]) &&
++          layout->bindings[b].desc_idx < num_descs &&
++          !layout->bindings[b].immutable_samplers) {
++         struct mali_sampler_packed sampler;
++
++         pan_pack(&sampler, SAMPLER, cfg) {
++            cfg.clamp_integer_array_indices = false;
++         }
++         write_desc(set, b, 0, &sampler, NO_SUBDESC);
++      }
++#endif
+    }
+ 
+    *out = set;
 diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
 index 4eac56793f2de6dc52f3918ade4c9f3d66db0f65..154cb7071f2ea6e82260246859a1a93df6783304 100644
 --- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
