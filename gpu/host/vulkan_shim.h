@@ -12,6 +12,7 @@
 #define HIDDEN_EXTENSION_NAME_MAX 256
 static char hidden_extensions[HIDDEN_EXTENSION_MAX][HIDDEN_EXTENSION_NAME_MAX];
 static int hidden_extension_count;
+static int feedback_loop_by_default;  // hidden for PanVK alone, not by the environment
 
 static void add_hidden_extension(const char* name, size_t len) {
     while (len > 0 && (*name == ' ' || *name == '\t')) {
@@ -43,6 +44,7 @@ static void load_hidden_extensions(int default_feedback_loop) {
     // Defaults take their entries first so a long custom list cannot drop them.
     const char* feedback = getenv("IDROID_VULKAN_HIDE_FEEDBACK_LOOP");
     int hide_feedback = default_feedback_loop;
+    feedback_loop_by_default = default_feedback_loop && !feedback;
     if (feedback) hide_feedback = feedback[0] != '\0' && strcmp(feedback, "0") != 0;
     if (hide_feedback) {
         add_hidden_extension("VK_EXT_attachment_feedback_loop_layout",
@@ -60,6 +62,26 @@ static void load_hidden_extensions(int default_feedback_loop) {
             p = comma + 1;
         }
     }
+}
+
+// PanVK's name of a Mali of the Bifrost generation that metal2vulkan's small floor takes
+// (architecture 7), "PanVK-G52 MC2".
+static int is_panvk_bifrost(const char* device) {
+    static const char* const names[] = {"PanVK-G31", "PanVK-G51", "PanVK-G52", "PanVK-G76"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        size_t len = strlen(names[i]);
+        if (strncmp(device, names[i], len) == 0 && (device[len] == '\0' || device[len] == ' '))
+            return 1;
+    }
+    return 0;
+}
+
+// Whether a device by that name keeps an extension the PanVK default hides: on a Mali-G52 the
+// passes that read their attachments through input attachments draw Liquid Glass wrong, and
+// those that use the feedback loop draw it right.
+static int keeps_feedback_loop(const char* device, const char* extension) {
+    return feedback_loop_by_default && is_panvk_bifrost(device) &&
+           strncmp(extension, "VK_EXT_attachment_feedback_loop_", 32) == 0;
 }
 
 static int is_hidden_extension(const char* name) {

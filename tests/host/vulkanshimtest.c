@@ -89,6 +89,24 @@ int main(void) {
     assert(is_hidden_extension(feedback_dynamic));
     assert(is_hidden_extension("VK_TEST_x"));
 
+    // By PanVK's default a Bifrost Mali keeps the feedback loop and the others do not.
+    reset_filter();
+    load_hidden_extensions(1);
+    assert(is_hidden_extension(feedback_layout));
+    assert(keeps_feedback_loop("PanVK-G52 MC2", feedback_layout));
+    assert(keeps_feedback_loop("PanVK-G76 MC12", feedback_dynamic));
+    assert(keeps_feedback_loop("PanVK-G52", feedback_layout));
+    assert(!keeps_feedback_loop("PanVK-G57 MC2", feedback_layout));
+    assert(!keeps_feedback_loop("PanVK-G610 MC6", feedback_layout));
+    assert(!keeps_feedback_loop("PanVK-G510 MC4", feedback_layout));
+    assert(!keeps_feedback_loop("PanVK-G52 MC2", "VK_KHR_maintenance4"));
+
+    // Asked for by name, it is hidden there too.
+    reset_filter();
+    setenv("IDROID_VULKAN_HIDE_FEEDBACK_LOOP", "1", 1);
+    load_hidden_extensions(1);
+    assert(!keeps_feedback_loop("PanVK-G52 MC2", feedback_layout));
+
     reset_filter();
     return 0;
 }

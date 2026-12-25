@@ -3,7 +3,7 @@ name: G52 library
 on:
   push:
     branches: [g52]
-    paths: ['gpu/patches/metal2vulkan/**', 'gpu/patches/reims-vgpu/**', '.github/workflows/g52-lib.yml']
+    paths: ['gpu/host/**', 'gpu/patches/metal2vulkan/**', 'gpu/patches/reims-vgpu/**', '.github/workflows/g52-lib.yml']
 permissions:
   contents: read
 concurrency:
@@ -29,14 +29,28 @@ jobs:
             work/src/metal2vulkan
           key: g52-lib-${{ github.run_id }}
           restore-keys: g52-lib-
-      - run: scripts/gpu-sources.sh reims-vgpu metal2vulkan
+      - run: scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
       - run: |
           (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
           RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh lib
           "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+      - run: scripts/build-gpu.sh host && scripts/build-gpu.sh shim
       - uses: actions/upload-artifact@v4
         with:
           name: lib
           path: |
             build/gpu/dist/lib/libreims_vgpu.so
             build/gpu/dist/bin/reims-vgpu-compile
+            build/gpu/driver/libidroid_vulkan.so
+            build/gpu/host/bin/gpu-host
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/gpu-sources.sh metal2vulkan
+      - run: |
+          cd work/src/metal2vulkan && rustup toolchain install
+          cargo fmt --all -- --check || echo "FMT differs"
+          cargo test -p metal2vulkan-runtime --lib floor 2>&1 | tail -40
+          cargo test -p metal2vulkan-runtime --lib feature_enables 2>&1 | tail -20

@@ -19,8 +19,8 @@
 //
 // Device extensions the driver advertises but cannot honor are hidden from enumeration:
 // IDROID_VULKAN_HIDE_EXTENSIONS lists names (comma separated), and
-// IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1 (default when IDROID_VULKAN_DRIVER_NAME is PanVK)
-// hides the attachment feedback loop extensions. gpu-host also loads this shim without a
+// IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1 (default when IDROID_VULKAN_DRIVER_NAME is PanVK, but
+// for a Mali of the Bifrost generation) hides the attachment feedback loop extensions. gpu-host also loads this shim without a
 // custom driver when either override is explicitly requested, so the system driver can be
 // filtered too.
 #include <dlfcn.h>
@@ -42,8 +42,14 @@ static PFN_vkGetPhysicalDeviceProperties2 real_get_props2;
 static PFN_vkCreateDevice real_create_device;
 static PFN_vkEnumerateDeviceExtensionProperties real_enum_device_ext;
 static int require_panvk;
+static PFN_vkGetPhysicalDeviceProperties real_get_props;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
+
+// Whether device `name` is shown `extension`.
+static int shows(const char* name, const char* extension) {
+    return !is_hidden_extension(extension) || keeps_feedback_loop(name, extension);
+}
 
 static VkResult VKAPI_CALL shim_enumerate_device_extension_properties(
     VkPhysicalDevice pd, const char* layer, uint32_t* n, VkExtensionProperties* out) {
@@ -61,15 +67,17 @@ static VkResult VKAPI_CALL shim_enumerate_device_extension_properties(
         free(tmp);
         return r;
     }
+    VkPhysicalDeviceProperties props = {0};
+    if (real_get_props) real_get_props(pd, &props);
     uint32_t filtered = 0;
     for (uint32_t i = 0; i < got; i++)
-        if (!is_hidden_extension(tmp[i].extensionName)) filtered++;
+        if (shows(props.deviceName, tmp[i].extensionName)) filtered++;
     if (!out) {
         *n = filtered;
     } else {
         uint32_t cap = *n, k = 0;
         for (uint32_t i = 0; i < got; i++) {
-            if (is_hidden_extension(tmp[i].extensionName)) continue;
+            if (!shows(props.deviceName, tmp[i].extensionName)) continue;
             if (k < cap) out[k] = tmp[i];
             k++;
         }
@@ -179,6 +187,8 @@ vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     if (hidden_extension_count > 0 && fn && name &&
         strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
         real_enum_device_ext = (PFN_vkEnumerateDeviceExtensionProperties)fn;
+        real_get_props =
+            (PFN_vkGetPhysicalDeviceProperties)target(instance, "vkGetPhysicalDeviceProperties");
         return (PFN_vkVoidFunction)shim_enumerate_device_extension_properties;
     }
     if (require_panvk && fn && name && strcmp(name, "vkCreateDevice") == 0) {
