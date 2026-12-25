@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: G52 library
+on:
+  push:
+    branches: [g52]
+    paths: ['gpu/patches/metal2vulkan/**', 'gpu/patches/reims-vgpu/**', '.github/workflows/g52-lib.yml']
+permissions:
+  contents: read
+concurrency:
+  group: g52-lib
+  cancel-in-progress: true
+jobs:
+  lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: g52-lib-${{ github.run_id }}
+          restore-keys: g52-lib-
+      - run: scripts/gpu-sources.sh reims-vgpu metal2vulkan
+      - run: |
+          (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
+          RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh lib
+          "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib
+          path: |
+            build/gpu/dist/lib/libreims_vgpu.so
+            build/gpu/dist/bin/reims-vgpu-compile
