@@ -2,3 +2,4 @@ kbase-limit-command-stream-waits-to-reported-scorebo.patch
 pan-bi-the-conversion-of-ST_CVT-and-ST_TILE-is-not-r.patch
 panvk-bifrost-update-after-bind-for-textures-sampler.patch
 panvk-jm-find-the-vertex-range-of-an-indexed-draw-th.patch
+panfrost-compiler-fix-bi_lower_vector-remap-and-bi_o.patch

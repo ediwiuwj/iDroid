@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lebon92 <353891402+lebon92@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:06:52 +0100
+Subject: [PATCH] panfrost/compiler: fix bi_lower_vector remap and
+ bi_out_of_ssa propagation bugs
+
+Fix four bugs in bi_ra.c that caused corrupted registers / shader
+miscompilation in complex shaders (such as Blender EEVEE shadow maps):
+
+1. bi_lower_vector(): only record remap[dest] = src when src is also an
+   SSA value (< first_reg), avoiding aliasing non-SSA phi registers.
+2. bi_out_of_ssa() copy propagation: preserve prop->src[s].offset when
+   replacing a bi_is_equiv() source instead of zeroing sub-vector offsets.
+3. bi_out_of_ssa() local 'reg = ssa' coalescing: skip moves with
+   non-zero dest or src component offsets.
+4. bi_out_of_ssa() write-after-write guard: set bail = true before
+   breaking out of bi_foreach_dest() so the outer reverse instruction
+   loop actually aborts instead of continuing past the WAW hazard.
+---
+ src/panfrost/compiler/bifrost/bi_ra.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 94b9d7ab19bc283e932a6f3e662deca297adbc4e..d86351feef6e4e3763741fc87a7ab844d07345d7 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -886,7 +886,7 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
+             src.offset = i;
+             bi_mov_i32_to(&b, I->dest[i], src);
+ 
+-            if (I->dest[i].value < first_reg)
++            if (I->dest[i].value < first_reg && src.value < first_reg)
+                remap[I->dest[i].value] = src;
+          }
+ 
+@@ -1303,7 +1303,9 @@ bi_out_of_ssa(bi_context *ctx)
+ 
+             bi_foreach_src(prop, s) {
+                if (bi_is_equiv(prop->src[s], I->dest[0])) {
+-                  bi_replace_src(prop, s, reg);
++                  bi_index repl = reg;
++                  repl.offset += prop->src[s].offset;
++                  bi_replace_src(prop, s, repl);
+                }
+             }
+          }
+@@ -1340,6 +1342,8 @@ bi_out_of_ssa(bi_context *ctx)
+             continue;
+          if (mov->src[0].value >= first_reg)
+             continue;
++         if (mov->dest[0].offset || mov->src[0].offset)
++            continue;
+          if (BITSET_TEST(multiple_uses, mov->src[0].value))
+             continue;
+ 
+@@ -1360,8 +1364,10 @@ bi_out_of_ssa(bi_context *ctx)
+ 
+             bi_foreach_dest(I, d) {
+                /* Bail: write-after-write */
+-               if (bi_is_equiv(I->dest[d], mov->dest[0]))
++               if (bi_is_equiv(I->dest[d], mov->dest[0])) {
++                  bail = true;
+                   break;
++               }
+ 
+                if (!bi_is_equiv(I->dest[d], mov->src[0]))
+                   continue;
+@@ -1372,7 +1378,7 @@ bi_out_of_ssa(bi_context *ctx)
+                break;
+             }
+ 
+-            if (found)
++            if (bail || found)
+                break;
+          }
+ 
