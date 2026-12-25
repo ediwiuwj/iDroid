@@ -1,0 +1,727 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:24:06 -0600
+Subject: [PATCH] panvk/bifrost: update-after-bind for textures, samplers,
+ storage images and texel buffers
+
+On Bifrost the descriptors a shader may use are copied into per-draw tables while the command
+buffer is recorded, so a set could not change after that, and an array of thousands of textures
+would be copied for every draw.
+
+A binding made with UPDATE_AFTER_BIND is no longer copied. Its textures and samplers are read by
+the hardware from the memory of the set: the draw's table is the set, up to the 65535 entries the
+renderer state can count. The elements of storage images and texel buffers go through an attribute
+buffer, whose index has 9 bits, so the shader computes their address from the descriptor instead.
+
+Exposed on v7 only. A shader reads such textures from one set.
+
+Upstream-Status: Pending
+Signed-off-by: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
+---
+ .../vulkan/panvk_descriptor_set_layout.h      |  28 ++
+ src/panfrost/vulkan/panvk_shader.h            |   9 +
+ src/panfrost/vulkan/panvk_vX_cmd_desc_state.c |  29 +-
+ src/panfrost/vulkan/panvk_vX_descriptor_set.c |  10 +
+ .../vulkan/panvk_vX_nir_lower_descriptors.c   | 335 ++++++++++++++++++
+ .../vulkan/panvk_vX_physical_device.c         |  39 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         |  16 +-
+ 7 files changed, 448 insertions(+), 18 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_descriptor_set_layout.h b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+index e59c89e2d3e64dd1565bcab8c6f750dd33d7d1dc..b267c9cedf4cb2c53dde0dbcec62feb2493c7278 100644
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -153,6 +153,34 @@ panvk_get_iub_size(uint32_t desc_count)
+    return (desc_count - 1) * PANVK_DESCRIPTOR_SIZE;
+ }
+ 
++/* Update-after-bind descriptors can change after the command buffer is
++ * recorded, so on Bifrost they can't go through the per-draw copied tables.
++ * Textures and samplers are read by the hardware from the set's memory, and
++ * the shader computes the address of storage image and texel buffer elements
++ * from the descriptor (MALI_ATTRIBUTE::buffer_index only has 9 bits). */
++static inline bool
++panvk_bifrost_desc_is_direct(
++   const struct panvk_descriptor_set_binding_layout *layout)
++{
++   if (!(layout->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT))
++      return false;
++
++   switch (layout->type) {
++   case VK_DESCRIPTOR_TYPE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* MALI_RENDERER_STATE::{texture,sampler}_count are 16-bit. */
++#define PANVK_BIFROST_MAX_DIRECT_DESCS 65535
++
+ struct panvk_subdesc_info {
+    VkDescriptorType type;
+    uint8_t plane;
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index f27068b3a7f1b801b49a7b8f2b5fb1ca9299b05d..5a93408f6cdfabe4d864e85f008c98c0f0b5d832 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -401,6 +401,15 @@ struct panvk_shader_desc_info {
+       struct panvk_priv_mem map;
+       uint32_t count[PANVK_BIFROST_DESC_TABLE_COUNT];
+    } others;
++
++   /* Update-after-bind textures and samplers are not copied: the hardware
++    * table is the memory of the set itself, from descriptor `first` on.
++    * count == 0 means the table is the copied one. */
++   struct panvk_direct_desc_table {
++      uint32_t set;
++      uint32_t first;
++      uint32_t count;
++   } direct_tex, direct_sampler;
+ #else
+    struct {
+       uint32_t map[MAX_DYNAMIC_BUFFERS];
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 8204f5e2eede7ab3eed4ad7811540c4fd89d865e..ed5242e7a79be0f8380df8b1639127f83c61232a 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -169,6 +169,16 @@ panvk_cmd_fill_dyn_ubos(const struct panvk_descriptor_state *desc_state,
+    }
+ }
+ 
++static uint64_t
++direct_table_addr(const struct panvk_descriptor_state *desc_state,
++                  const struct panvk_direct_desc_table *table)
++{
++   const struct panvk_descriptor_set *set = desc_state->sets[table->set];
++
++   return set ? set->descs.dev + (uint64_t)table->first * PANVK_DESCRIPTOR_SIZE
++              : 0;
++}
++
+ VkResult
+ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+    struct panvk_cmd_buffer *cmdbuf,
+@@ -211,9 +221,11 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+    }
+ 
+    uint32_t tex_count =
+-      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE];
++      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE] +
++      desc_info->direct_tex.count;
+    uint32_t sampler_count =
+-      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER];
++      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER] +
++      desc_info->direct_sampler.count;
+ 
+    if (tex_count && !sampler_count) {
+       struct pan_ptr sampler = panvk_cmd_alloc_desc(cmdbuf, SAMPLER);
+@@ -229,6 +241,19 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+       shader_desc_state->tables_cpu[PANVK_BIFROST_DESC_TABLE_SAMPLER] = sampler.cpu;
+    }
+ 
++   /* The copy count of a direct table is always zero, so nothing is ever
++    * copied over the set. */
++   if (desc_info->direct_tex.count) {
++      shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE] =
++         direct_table_addr(desc_state, &desc_info->direct_tex);
++      shader_desc_state->tables_cpu[PANVK_BIFROST_DESC_TABLE_TEXTURE] = NULL;
++   }
++   if (desc_info->direct_sampler.count) {
++      shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER] =
++         direct_table_addr(desc_state, &desc_info->direct_sampler);
++      shader_desc_state->tables_cpu[PANVK_BIFROST_DESC_TABLE_SAMPLER] = NULL;
++   }
++
+    return VK_SUCCESS;
+ }
+ #else
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+index f20437943c93b40aee7af088850f9c0ef6ac5062..0c689242aeae7922df0a5f66c740647975fee513 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -100,6 +100,16 @@ write_nulldesc_v7(struct panvk_descriptor_set *set, uint32_t binding, uint32_t e
+    const uint32_t *desc;
+    uint32_t zero[8] = {0};
+ 
++   /* The shader takes attribute type 0 as a null descriptor. */
++   if (panvk_bifrost_desc_is_direct(&set->layout->bindings[binding]) &&
++       (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
++        type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
++        type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) {
++      write_desc_data(set, binding, elem, subdesc, 0, zero,
++                      PANVK_DESCRIPTOR_SIZE);
++      return;
++   }
++
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+index 4eac56793f2de6dc52f3918ade4c9f3d66db0f65..154cb7071f2ea6e82260246859a1a93df6783304 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -43,6 +43,7 @@ struct lower_desc_info {
+    struct lower_desc_map dyn_ubos;
+    struct lower_desc_map dyn_ssbos;
+    struct lower_desc_map others[PANVK_BIFROST_DESC_TABLE_COUNT];
++   struct panvk_direct_desc_table direct_tex, direct_sampler;
+ #else
+    uint32_t dummy_sampler_handle;
+    uint32_t dyn_bufs_start;
+@@ -56,6 +57,7 @@ struct lower_desc_ctx {
+    const struct panvk_descriptor_set_layout *set_layouts[MAX_SETS];
+    struct lower_desc_info desc_info;
+    struct hash_table_u64 *ht;
++   bool collect_direct;
+    bool add_bounds_checks;
+    bool null_descriptor_support;
+    nir_address_format ubo_addr_format;
+@@ -131,6 +133,28 @@ desc_type_to_table_type(
+ }
+ #endif
+ 
++#if PAN_ARCH < 9
++static const struct panvk_direct_desc_table *
++direct_table_for_binding(
++   const struct lower_desc_ctx *ctx,
++   const struct panvk_descriptor_set_binding_layout *layout,
++   struct panvk_subdesc_info subdesc)
++{
++   if (vk_descriptor_type_is_dynamic(layout->type))
++      return NULL;
++
++   switch (desc_type_to_table_type(
++      layout, subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER)) {
++   case PANVK_BIFROST_DESC_TABLE_TEXTURE:
++      return &ctx->desc_info.direct_tex;
++   case PANVK_BIFROST_DESC_TABLE_SAMPLER:
++      return &ctx->desc_info.direct_sampler;
++   default:
++      return NULL;
++   }
++}
++#endif
++
+ static uint32_t
+ shader_desc_idx(uint32_t set, uint32_t binding,
+                 struct panvk_subdesc_info subdesc,
+@@ -152,6 +176,19 @@ shader_desc_idx(uint32_t set, uint32_t binding,
+    if (PAN_ARCH < 9 && bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+       return bind_layout->desc_idx;
+ 
++#if PAN_ARCH < 9
++   const struct panvk_direct_desc_table *direct =
++      direct_table_for_binding(ctx, bind_layout, subdesc);
++   if (direct && direct->count) {
++      /* One hardware table per shader: what is in no part of it reads its
++       * first entry. */
++      if (!panvk_bifrost_desc_is_direct(bind_layout) || direct->set != set)
++         return 0;
++
++      return bind_layout->desc_idx + subdesc_idx - direct->first;
++   }
++#endif
++
+    struct desc_id src = {
+       .set = set,
+       .sampler_subdesc = subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER,
+@@ -718,6 +755,250 @@ load_img_samples(nir_builder *b, nir_deref_instr *deref,
+                                BITFIELD_MASK(3));
+    return nir_ishl(b, one, sample_count);
+ }
++
++static const struct panvk_descriptor_set_binding_layout *
++deref_binding_layout(nir_deref_instr *deref, const struct lower_desc_ctx *ctx)
++{
++   uint32_t set, binding, index_imm, max_idx;
++   nir_def *index_ssa;
++   get_resource_deref_binding(deref, &set, &binding, &index_imm, &index_ssa,
++                              &max_idx);
++   return get_binding_layout(set, binding, ctx);
++}
++
++/* A null storage image or texel buffer (attribute type 0) has size 0. */
++static nir_def *
++zero_if_direct_null(nir_builder *b, nir_deref_instr *deref, nir_def *size,
++                    const struct lower_desc_ctx *ctx)
++{
++   if (!panvk_bifrost_desc_is_direct(deref_binding_layout(deref, ctx)))
++      return size;
++
++   nir_def *w0 = load_resource_deref_desc(
++      b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0, 1, 32, ctx);
++   nir_def *is_null = nir_ieq_imm(b, nir_iand_imm(b, w0, BITFIELD_MASK(6)), 0);
++   return nir_bcsel(b, is_null, nir_imm_zero(b, size->num_components, 32),
++                    size);
++}
++
++/* Spreads the low 4 bits of v to the even bits. */
++static nir_def *
++spread_4bits(nir_builder *b, nir_def *v)
++{
++   v = nir_iand_imm(b, v, 0xf);
++   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33);
++   return nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55);
++}
++
++struct direct_texel {
++   nir_def *addr;
++   nir_def *cvt;
++   nir_def *oob;
++};
++
++/* What LEA_ATTR_TEX and LEA_ATTR answer, computed from the descriptor
++ * prepare_attr_buf_descs() or pan_buffer_texture_emit() wrote in the set. */
++static struct direct_texel
++build_direct_texel(nir_builder *b, nir_deref_instr *deref, nir_def *coords,
++                   enum glsl_sampler_dim dim, bool is_array,
++                   nir_alu_type reg_type, const struct lower_desc_ctx *ctx)
++{
++   nir_def *lo = load_resource_deref_desc(
++      b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0, 4, 32, ctx);
++   nir_def *hi = load_resource_deref_desc(
++      b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16, 4, 32, ctx);
++   nir_def *w0 = nir_channel(b, lo, 0);
++   nir_def *type = nir_iand_imm(b, w0, BITFIELD_MASK(6));
++   nir_def *is_null = nir_ieq_imm(b, type, 0);
++   nir_def *addr = nir_pack_64_2x32_split(
++      b, nir_iand_imm(b, w0, ~BITFIELD_MASK(6)),
++      nir_iand_imm(b, nir_channel(b, lo, 1), BITFIELD_MASK(24)));
++   nir_def *x = nir_channel(b, coords, 0);
++   nir_def *fmt, *oob;
++
++   if (dim == GLSL_SAMPLER_DIM_BUF) {
++      nir_def *stride = nir_channel(b, lo, 2);
++      nir_def *offset = nir_iadd(b, nir_imul(b, x, stride),
++                                 nir_channel(b, hi, 1));
++
++      /* Elements are at most 16 bytes, so an index below 2^27 can't wrap. */
++      oob = nir_ior(b, nir_uge_imm(b, x, 1u << 27),
++                    nir_ult(b, nir_channel(b, lo, 3),
++                            nir_iadd(b, offset, stride)));
++      addr = nir_iadd(b, addr, nir_u2u64(b, offset));
++      fmt = nir_ushr_imm(b, nir_channel(b, hi, 0), 10);
++   } else {
++      nir_def *stride_fmt = nir_channel(b, lo, 2);
++      nir_def *bpp = nir_iand_imm(b, stride_fmt, BITFIELD_MASK(7));
++      nir_def *row_stride = nir_channel(b, hi, 2);
++      nir_def *zero = nir_imm_int(b, 0);
++      nir_def *y = zero, *z = zero;
++
++      if (dim == GLSL_SAMPLER_DIM_1D) {
++         if (is_array)
++            z = nir_channel(b, coords, 1);
++      } else {
++         y = nir_channel(b, coords, 1);
++         if (is_array || dim == GLSL_SAMPLER_DIM_3D ||
++             dim == GLSL_SAMPLER_DIM_CUBE)
++            z = nir_channel(b, coords, 2);
++      }
++
++      /* The dimensions have a minus(1) modifier. */
++      nir_def *tr = nir_channel(b, hi, 1);
++      oob = nir_ior(
++         b, nir_ult(b, nir_ushr_imm(b, nir_channel(b, hi, 0), 16), x),
++         nir_ior(b, nir_ult(b, nir_iand_imm(b, tr, 0xffff), y),
++                 nir_ult(b, nir_ushr_imm(b, tr, 16), z)));
++
++      nir_def *linear =
++         nir_iadd(b, nir_imul(b, y, row_stride), nir_imul(b, x, bpp));
++
++      /* 16x16 texel tiles; a texel's place in its tile takes, for each bit
++       * pair, y_i above x_i ^ y_i. */
++      nir_def *in_tile = nir_ixor(b, nir_imul_imm(b, spread_4bits(b, y), 3),
++                                  spread_4bits(b, x));
++      nir_def *texel = nir_ior(
++         b, nir_ishl_imm(b, nir_ushr_imm(b, x, 4), 8), in_tile);
++      nir_def *tiled =
++         nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, 4), row_stride),
++                  nir_imul(b, texel, bpp));
++
++      nir_def *is_tiled =
++         nir_ieq_imm(b, type, MALI_ATTRIBUTE_TYPE_3D_INTERLEAVED);
++      addr = nir_iadd(b, addr,
++                      nir_u2u64(b, nir_bcsel(b, is_tiled, tiled, linear)));
++      addr = nir_iadd(b, addr,
++                      nir_umul_2x32_64(b, z, nir_channel(b, hi, 3)));
++      fmt = nir_ushr_imm(b, stride_fmt, 10);
++   }
++
++   oob = nir_ior(b, oob, is_null);
++
++   uint32_t reg_fmt;
++   enum pipe_format null_fmt;
++   const bool is_16bit = nir_alu_type_get_type_size(reg_type) == 16;
++   switch (nir_alu_type_get_base_type(reg_type)) {
++   case nir_type_float:
++      reg_fmt = is_16bit ? MALI_REGISTER_FILE_FORMAT_F16
++                         : MALI_REGISTER_FILE_FORMAT_F32;
++      null_fmt = PIPE_FORMAT_R32_FLOAT;
++      break;
++   case nir_type_int:
++      reg_fmt = is_16bit ? MALI_REGISTER_FILE_FORMAT_I16
++                         : MALI_REGISTER_FILE_FORMAT_I32;
++      null_fmt = PIPE_FORMAT_R32_SINT;
++      break;
++   default:
++      reg_fmt = is_16bit ? MALI_REGISTER_FILE_FORMAT_U16
++                         : MALI_REGISTER_FILE_FORMAT_U32;
++      null_fmt = PIPE_FORMAT_R32_UINT;
++      break;
++   }
++
++   /* The conversion of a format of zero is an invalid instruction. */
++   fmt = nir_bcsel(
++      b, is_null,
++      nir_imm_int(b, GENX(pan_format_from_pipe_format)(null_fmt)->hw), fmt);
++
++   return (struct direct_texel){
++      /* Out of bounds goes to the memory sink. */
++      .addr = nir_bcsel(b, oob, nir_imm_int64(b, 0x8ull << 60), addr),
++      .cvt = nir_ior_imm(b, fmt, reg_fmt << 24),
++      .oob = oob,
++   };
++}
++
++static nir_def *
++load_direct_texel(nir_builder *b, const struct direct_texel *texel,
++                  unsigned num_components, unsigned bit_size,
++                  nir_alu_type dest_type)
++{
++   nir_def *val = nir_load_global_cvt_pan(b, num_components, bit_size,
++                                          texel->addr, texel->cvt,
++                                          .dest_type = dest_type);
++   return nir_bcsel(b, texel->oob, nir_imm_zero(b, num_components, bit_size),
++                    val);
++}
++
++static bool
++lower_direct_texel_fetch(nir_builder *b, nir_tex_instr *tex,
++                         const struct lower_desc_ctx *ctx)
++{
++   if (tex->op != nir_texop_txf || tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
++      return false;
++
++   int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   int coord_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   assert(tex_src_idx >= 0 && coord_src_idx >= 0);
++
++   nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
++   if (!panvk_bifrost_desc_is_direct(deref_binding_layout(deref, ctx)))
++      return false;
++
++   const nir_alu_type dest_type =
++      nir_alu_type_get_base_type(tex->dest_type) | tex->def.bit_size;
++   struct direct_texel texel =
++      build_direct_texel(b, deref, tex->src[coord_src_idx].src.ssa,
++                         GLSL_SAMPLER_DIM_BUF, false, dest_type, ctx);
++   nir_def_replace(&tex->def,
++                   load_direct_texel(b, &texel, tex->def.num_components,
++                                     tex->def.bit_size, dest_type));
++   return true;
++}
++
++static bool
++lower_direct_img(nir_builder *b, nir_intrinsic_instr *intr,
++                 const struct lower_desc_ctx *ctx)
++{
++   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++   if (!panvk_bifrost_desc_is_direct(deref_binding_layout(deref, ctx)))
++      return false;
++
++   nir_alu_type type = nir_type_uint32;
++   if (intr->intrinsic == nir_intrinsic_image_deref_load)
++      type = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) |
++             intr->def.bit_size;
++   else if (intr->intrinsic == nir_intrinsic_image_deref_store)
++      type = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) |
++             intr->src[3].ssa->bit_size;
++
++   struct direct_texel texel = build_direct_texel(
++      b, deref, intr->src[1].ssa, nir_intrinsic_image_dim(intr),
++      nir_intrinsic_image_array(intr), type, ctx);
++
++   nir_def *res;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++      res = load_direct_texel(b, &texel, intr->def.num_components,
++                              intr->def.bit_size, type);
++      break;
++   case nir_intrinsic_image_deref_store:
++      nir_store_global_cvt_pan(b, intr->src[3].ssa, texel.addr, texel.cvt,
++                               .src_type = type);
++      nir_instr_remove(&intr->instr);
++      return true;
++   case nir_intrinsic_image_deref_atomic:
++      res = nir_global_atomic(b, intr->def.bit_size, texel.addr,
++                              intr->src[3].ssa,
++                              .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   case nir_intrinsic_image_deref_atomic_swap:
++      res = nir_global_atomic_swap(b, intr->def.bit_size, texel.addr,
++                                   intr->src[3].ssa, intr->src[4].ssa,
++                                   .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   default:
++      UNREACHABLE("Unexpected image intrinsic");
++   }
++
++   if (intr->intrinsic != nir_intrinsic_image_deref_load)
++      res = nir_bcsel(b, texel.oob, nir_imm_zero(b, 1, intr->def.bit_size),
++                      res);
++
++   nir_def_replace(&intr->def, res);
++   return true;
++}
+ #endif /* PAN_ARCH < 9 */
+ 
+ static uint32_t
+@@ -730,6 +1011,9 @@ get_desc_array_stride(const struct panvk_descriptor_set_binding_layout *layout,
+    if (layout->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+       return 1;
+ 
++   if (panvk_bifrost_desc_is_direct(layout))
++      return panvk_get_desc_stride(layout);
++
+    /* On Bifrost, descriptors are copied from the sets to the final
+     * descriptor tables which are per-type. For combined image-sampler,
+     * the stride is {textures/samplers}_per_desc in this context;
+@@ -846,6 +1130,9 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
+    lower_tex_immutable(b, tex, ctx);
+ 
+ #if PAN_ARCH < 9
++   if (lower_direct_texel_fetch(b, tex, ctx))
++      return true;
++
+    if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+        tex->op == nir_texop_texture_samples) {
+       int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+@@ -859,6 +1146,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
+       case nir_texop_txs:
+          res = nir_channels(b, load_tex_size(b, deref, dim, tex->is_array, ctx),
+                             nir_component_mask(tex->def.num_components));
++         if (dim == GLSL_SAMPLER_DIM_BUF)
++            res = zero_if_direct_null(b, deref, res, ctx);
+          break;
+       case nir_texop_query_levels:
+          assert(tex->def.num_components == 1);
+@@ -1008,6 +1297,7 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
+       case nir_intrinsic_image_deref_size:
+          res = nir_channels(b, load_img_size(b, deref, dim, is_array, ctx),
+                             nir_component_mask(intr->def.num_components));
++         res = zero_if_direct_null(b, deref, res, ctx);
+          break;
+       case nir_intrinsic_image_deref_samples:
+          res = load_img_samples(b, deref, dim, ctx);
+@@ -1021,6 +1311,11 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
+    }
+ #endif
+ 
++#if PAN_ARCH < 9
++   if (lower_direct_img(b, intr, ctx))
++      return true;
++#endif
++
+    nir_rewrite_image_intrinsic(intr, get_img_index(b, deref, ctx),
+                                nir_image_intrinsic_type_default);
+ 
+@@ -1243,6 +1538,37 @@ record_binding(struct lower_desc_ctx *ctx, unsigned set, unsigned binding,
+ 
+    assert(subdesc_idx < desc_stride);
+ 
++#if PAN_ARCH < 9
++   const bool is_direct = panvk_bifrost_desc_is_direct(binding_layout);
++   struct panvk_direct_desc_table *direct =
++      (struct panvk_direct_desc_table *)direct_table_for_binding(
++         ctx, binding_layout, subdesc);
++
++   if (ctx->collect_direct) {
++      if (!is_direct || !direct || (direct->count && direct->set != set))
++         return;
++
++      uint32_t elems = max_idx == UINT32_MAX
++                          ? binding_layout->desc_count
++                          : MIN2(max_idx + 1, binding_layout->desc_count);
++      uint32_t first = binding_layout->desc_idx;
++      uint32_t end = first + elems * panvk_get_desc_stride(binding_layout);
++
++      if (direct->count) {
++         first = MIN2(first, direct->first);
++         end = MAX2(end, direct->first + direct->count);
++      }
++
++      direct->set = set;
++      direct->first = first;
++      direct->count = MIN2(end - first, PANVK_BIFROST_MAX_DIRECT_DESCS);
++      return;
++   }
++
++   if (is_direct || (direct && direct->count))
++      return;
++#endif
++
+    struct desc_id src = {
+       .set = set,
+       .sampler_subdesc = subdesc.type == VK_DESCRIPTOR_TYPE_SAMPLER,
+@@ -1536,6 +1862,8 @@ upload_shader_desc_info(struct panvk_device *dev,
+ 
+    assert(lower_info->dyn_ubos.count <=
+           ARRAY_SIZE(desc_info->dyn_ubos.map));
++   desc_info->direct_tex = lower_info->direct_tex;
++   desc_info->direct_sampler = lower_info->direct_sampler;
+    desc_info->dyn_ubos.count = lower_info->dyn_ubos.count;
+    if (lower_info->dyn_ubos.count != 0)
+       memcpy(desc_info->dyn_ubos.map, lower_info->dyn_ubos.map,
+@@ -1601,6 +1929,13 @@ panvk_per_arch(nir_lower_descriptors)(
+             nir_metadata_control_flow, NULL);
+ #endif
+ 
++#if PAN_ARCH < 9
++   ctx.collect_direct = true;
++   NIR_PASS(_, nir, nir_shader_instructions_pass, collect_instr_desc_access,
++            nir_metadata_all, &ctx);
++   ctx.collect_direct = false;
++#endif
++
+    NIR_PASS(progress, nir, nir_shader_instructions_pass,
+             collect_instr_desc_access, nir_metadata_all, &ctx);
+    if (!progress)
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 7c1e55556623507bed5b38105fd542619f33a0f6..b319a86622ea9272f12c8ce6c38b54a8ddabad0d 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -34,6 +34,17 @@
+ /* We reserve one ubo for push constant, one for sysvals and one per-set for the
+  * descriptor metadata  */
+ #define RESERVED_UBO_COUNT                   6
++/* Update-after-bind on Bifrost (see panvk_bifrost_desc_is_direct()): textures
++ * and samplers are bound by the 16-bit counts of the renderer state, and the
++ * types whose address the shader computes by nothing but memory. */
++#if PAN_ARCH == 7
++#define UAB_MAX_DIRECT   PANVK_BIFROST_MAX_DIRECT_DESCS
++#define UAB_MAX_SOFTWARE (1 << 20)
++#else
++#define UAB_MAX_DIRECT   0
++#define UAB_MAX_SOFTWARE 0
++#endif
++
+ #define MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS (32 - RESERVED_UBO_COUNT)
+ 
+ void
+@@ -444,12 +455,12 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderUniformTexelBufferArrayNonUniformIndexing = true,
+       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
+       .descriptorBindingUniformBufferUpdateAfterBind = PAN_ARCH >= 9,
+-      .descriptorBindingSampledImageUpdateAfterBind = PAN_ARCH >= 9,
+-      .descriptorBindingStorageImageUpdateAfterBind = PAN_ARCH >= 9,
++      .descriptorBindingSampledImageUpdateAfterBind = PAN_ARCH >= 7,
++      .descriptorBindingStorageImageUpdateAfterBind = PAN_ARCH >= 7,
+       .descriptorBindingStorageBufferUpdateAfterBind = PAN_ARCH >= 9,
+-      .descriptorBindingUniformTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
+-      .descriptorBindingStorageTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
+-      .descriptorBindingUpdateUnusedWhilePending = PAN_ARCH >= 9,
++      .descriptorBindingUniformTexelBufferUpdateAfterBind = PAN_ARCH >= 7,
++      .descriptorBindingStorageTexelBufferUpdateAfterBind = PAN_ARCH >= 7,
++      .descriptorBindingUpdateUnusedWhilePending = PAN_ARCH >= 7,
+       /* On Bifrost the descriptors a shader may use are copied into per-draw tables without
+        * being looked at, and the GPU reads an entry only when the shader uses it, so one
+        * that was never written is as harmless there as in the set. */
+@@ -1179,9 +1190,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .shaderRoundingModeRTZFloat32 = true,
+       .shaderRoundingModeRTZFloat64 = false,
+       .maxUpdateAfterBindDescriptorsInAllPools =
+-         PAN_ARCH >= 9 ? UINT32_MAX : 0,
++         PAN_ARCH >= 9 ? UINT32_MAX : UAB_MAX_SOFTWARE,
+       /* VK_EXT_descriptor_indexing */
+-      .maxUpdateAfterBindDescriptorsInAllPools = PAN_ARCH >= 9 ? UINT32_MAX : 0,
++      .maxUpdateAfterBindDescriptorsInAllPools = PAN_ARCH >= 9 ? UINT32_MAX : UAB_MAX_SOFTWARE,
+       .shaderUniformBufferArrayNonUniformIndexingNative = false,
+       .shaderSampledImageArrayNonUniformIndexingNative = false,
+       .shaderStorageBufferArrayNonUniformIndexingNative = false,
+@@ -1190,21 +1201,21 @@ panvk_per_arch(get_physical_device_properties)(
+       .robustBufferAccessUpdateAfterBind = PAN_ARCH >= 9,
+       .quadDivergentImplicitLod = false,
+       .maxPerStageDescriptorUpdateAfterBindSamplers =
+-         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLERS : 0,
++         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLERS : UAB_MAX_DIRECT,
+       .maxPerStageDescriptorUpdateAfterBindUniformBuffers =
+          PAN_ARCH >= 9 ? MAX_PER_STAGE_UNIFORM_BUFFERS : 0,
+       .maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+          PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_BUFFERS : 0,
+       .maxPerStageDescriptorUpdateAfterBindSampledImages =
+-         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLED_IMAGES : 0,
++         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLED_IMAGES : UAB_MAX_DIRECT,
+       .maxPerStageDescriptorUpdateAfterBindStorageImages =
+-         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_IMAGES : 0,
++         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_IMAGES : UAB_MAX_SOFTWARE,
+       .maxPerStageDescriptorUpdateAfterBindInputAttachments =
+          PAN_ARCH >= 9 ? MAX_PER_STAGE_INPUT_ATTACHMENTS : 0,
+       .maxPerStageUpdateAfterBindResources =
+-         PAN_ARCH >= 9 ? MAX_PER_STAGE_RESOURCES : 0,
++         PAN_ARCH >= 9 ? MAX_PER_STAGE_RESOURCES : UAB_MAX_SOFTWARE,
+       .maxDescriptorSetUpdateAfterBindSamplers =
+-         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS : 0,
++         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS : UAB_MAX_DIRECT,
+       .maxDescriptorSetUpdateAfterBindUniformBuffers =
+          PAN_ARCH >= 9 ? MAX_PER_SET_UNIFORM_BUFFERS : 0,
+       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+@@ -1214,9 +1225,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+          PAN_ARCH >= 9 ? MAX_DYNAMIC_STORAGE_BUFFERS : 0,
+       .maxDescriptorSetUpdateAfterBindSampledImages =
+-         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLED_IMAGES : 0,
++         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLED_IMAGES : UAB_MAX_DIRECT,
+       .maxDescriptorSetUpdateAfterBindStorageImages =
+-         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_IMAGES : 0,
++         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_IMAGES : UAB_MAX_SOFTWARE,
+       .maxDescriptorSetUpdateAfterBindInputAttachments =
+          PAN_ARCH >= 9 ? MAX_PER_SET_INPUT_ATTACHMENTS : 0,
+       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f9108f11b241730e2f8c3cca9b6a0d4e283ec629..0c5527ff801fc9a7604930c878a15fc014ec6885 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1765,9 +1765,11 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+       desc_info->others.count[PANVK_BIFROST_DESC_TABLE_UBO] +
+       desc_info->dyn_ubos.count;
+    shader->info.texture_count =
+-      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE];
++      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE] +
++      desc_info->direct_tex.count;
+    shader->info.sampler_count =
+-      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER];
++      desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER] +
++      desc_info->direct_sampler.count;
+ 
+    /* Dummy sampler. */
+    if (!shader->info.sampler_count && shader->info.texture_count)
+@@ -3228,6 +3230,11 @@ shader_desc_info_deserialize(struct panvk_device *dev,
+                    sizeof(*shader->desc_info.dyn_ssbos.map) *
+                       shader->desc_info.dyn_ssbos.count);
+ 
++   blob_copy_bytes(blob, &shader->desc_info.direct_tex,
++                   sizeof(shader->desc_info.direct_tex));
++   blob_copy_bytes(blob, &shader->desc_info.direct_sampler,
++                   sizeof(shader->desc_info.direct_sampler));
++
+    uint32_t others_count = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(shader->desc_info.others.count); i++) {
+       shader->desc_info.others.count[i] = blob_read_uint32(blob);
+@@ -3431,6 +3438,11 @@ shader_desc_info_serialize(struct blob *blob,
+                     sizeof(*shader->desc_info.dyn_ssbos.map) *
+                        shader->desc_info.dyn_ssbos.count);
+ 
++   blob_write_bytes(blob, &shader->desc_info.direct_tex,
++                    sizeof(shader->desc_info.direct_tex));
++   blob_write_bytes(blob, &shader->desc_info.direct_sampler,
++                    sizeof(shader->desc_info.direct_sampler));
++
+    unsigned others_count = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(shader->desc_info.others.count); i++) {
+       blob_write_uint32(blob, shader->desc_info.others.count[i]);

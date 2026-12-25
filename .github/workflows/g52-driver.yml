@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: G52 driver
+on:
+  push:
+    branches: [g52]
+    paths: ['gpu/patches/panvk/**', '.github/workflows/g52-driver.yml']
+permissions:
+  contents: read
+concurrency:
+  group: g52-driver
+  cancel-in-progress: true
+jobs:
+  driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build bison flex glslang-tools pkg-config patch spirv-tools \
+            clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev ccache
+          sudo ln -sf /usr/lib/llvm-20/bin/llvm-config /usr/local/bin/llvm-config
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+      - run: |
+          read -r _ url rev < <(grep '^panvk ' gpu/sources.lock)
+          git init -q p && cd p && git fetch -q --depth 1 "$url" "$rev" && git checkout -q FETCH_HEAD
+          while read -r f; do git apply --index "../gpu/patches/panvk/$f"; done < ../gpu/patches/panvk/series
+      # Host tools take most of the build and only change with the compiler.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: cc-${{ github.run_id }}
+          restore-keys: cc-
+      - run: cd p && ./build.sh "$NDK" 2>&1 | tee ../build.log | grep -E 'error|warning: unused|FAILED|^ninja' | head -60; exit ${PIPESTATUS[0]}
+      - if: failure()
+        run: tail -60 build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: p/build-android/libvulkan_panfrost.so
