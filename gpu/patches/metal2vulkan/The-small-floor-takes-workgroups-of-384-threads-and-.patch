@@ -19,14 +19,14 @@ Signed-off-by: ediwiuwj <218842615+ediwiuwj@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/floor.rs      |  62 +++++++----
  crates/metal2vulkan-runtime/src/pipeline.rs   |   6 +-
  .../src/render_encoder.rs                     |   2 +-
- .../metal2vulkan-runtime/src/tests/arrays.rs  |   6 +-
- .../src/tests/feature_enables.rs              |   6 +-
- .../metal2vulkan-runtime/src/tests/floor.rs   |  26 +++--
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |   8 +-
+ .../src/tests/feature_enables.rs              |   8 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  29 +++--
  crates/metal2vulkan-runtime/src/texture.rs    |  29 +++--
- 8 files changed, 145 insertions(+), 96 deletions(-)
+ 8 files changed, 150 insertions(+), 98 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 5ff4a059d76e1c14f352dcaca836341bfa2a51ba..aa044f911c9d94ad34da84d1a6c5f73177903b76 100644
+index 5ff4a059d76e1c14f352dcaca836341bfa2a51ba..030ccf74eb70d03638ac74857d0aec2fb51f415e 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -44,7 +44,7 @@
@@ -44,8 +44,8 @@ index 5ff4a059d76e1c14f352dcaca836341bfa2a51ba..aa044f911c9d94ad34da84d1a6c5f731
  use crate::floor::{
 -    BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
 -    SAMPLER_ELEMENTS, SAMPLER_VARIANTS, TEXTURES,
-+    level_elements, plane_elements, textures, BelowFloor, Missing, LEVEL_RUN, SAMPLERS,
-+    SAMPLER_ARRAYS, SAMPLER_ELEMENTS, SAMPLER_VARIANTS,
++    level_elements, plane_elements, textures, BelowFloor, Missing, IDENTITY_TEXTURES, LEVEL_RUN,
++    SAMPLERS, SAMPLER_ARRAYS, SAMPLER_ELEMENTS, SAMPLER_VARIANTS,
  };
  use crate::Device;
  use ash::vk;
@@ -547,15 +547,17 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..837347660244d9ca0627aed479d7b8ec
              planes_in = true;
          }
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index c22c75885d30391e113ebc6d6a87e5290fa3de83..63d237c15674fa0c5d207c19ad2c4883520f5483 100644
+index c22c75885d30391e113ebc6d6a87e5290fa3de83..cbcf72d478b149e9dcd599067e73d51eefd9eac9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-@@ -175,7 +175,7 @@ mod on_device {
+@@ -174,8 +174,8 @@ fn of_the_device_accepts_occupancy_binding_only_when_emulating_null_descriptor()
+ mod on_device {
      use super::refusal;
      use crate::arrays::{
-         layout_counts, make_plane_set, supported, with_arrays_layout, with_planes_layout, Arrays,
+-        layout_counts, make_plane_set, supported, with_arrays_layout, with_planes_layout, Arrays,
 -        Written, PLANE_NULL, SAMPLED_BINDING, SAMPLED_NULL, STORAGE_BINDING, STORAGE_NULL,
-+        Written, PLANE_NULL, SAMPLED_BINDING, sampled_null(), STORAGE_BINDING, storage_null(),
++        layout_counts, make_plane_set, sampled_null, storage_null, supported, with_arrays_layout,
++        with_planes_layout, Arrays, Written, PLANE_NULL, SAMPLED_BINDING, STORAGE_BINDING,
      };
      use crate::tests::devices_of_the_cfgs_kind;
      use crate::{
@@ -572,17 +574,19 @@ index c22c75885d30391e113ebc6d6a87e5290fa3de83..63d237c15674fa0c5d207c19ad2c4883
                  let planes = core.arrays.plane_set().expect("set 2");
                  ends_at(6, (planes, 0, PLANE_NULL, true));
 diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
-index b7b9f96c14faed317c92fbaa76606c19a83b363d..cc5bf3d085cbfb946f506c72d7d9666e4a943ac4 100644
+index b7b9f96c14faed317c92fbaa76606c19a83b363d..dcafc3f2fae081e1a644981a5da7108328946954 100644
 --- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
-@@ -7,8 +7,8 @@
+@@ -6,9 +6,9 @@
+ 
  use super::floor::{at_the_floor, table};
  use crate::floor::{
-     creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
+-    creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
 -    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, INDIRECT_COMMANDS, LEVEL_ELEMENTS,
 -    SAMPLER_DESCRIPTORS, TEXTURES,
-+    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, INDIRECT_COMMANDS, level_elements,
-+    SAMPLER_DESCRIPTORS, textures,
++    creation_extensions, decide, enable_set, level_elements, shader_enables, shader_extension,
++    textures, vulkan_name, Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, INDIRECT_COMMANDS,
++    SAMPLER_DESCRIPTORS,
  };
  use ash::vk;
  use metal2vulkan::device::{
@@ -596,7 +600,7 @@ index b7b9f96c14faed317c92fbaa76606c19a83b363d..cc5bf3d085cbfb946f506c72d7d9666e
      descriptors.max_per_stage_update_after_bind_resources =
          images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index b364bede2fba4667870fe61de528b03e66357d6b..772e595412567384f6ca1844fb3806312704bc57 100644
+index b364bede2fba4667870fe61de528b03e66357d6b..80b2cfcdaf16aca6806994851264e5e92a1b9231 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -580,14 +580,24 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
@@ -631,7 +635,7 @@ index b364bede2fba4667870fe61de528b03e66357d6b..772e595412567384f6ca1844fb380631
  fn fetch_elements_follows_available_descriptor_headroom() {
      use crate::floor::{
 -        fetch_elements, FETCH_ELEMENTS, PLANE_ELEMENTS, SAMPLER_DESCRIPTORS, TEXTURES,
-+        fetch_elements, FETCH_ELEMENTS, plane_elements(), SAMPLER_DESCRIPTORS, textures(),
++        fetch_elements, plane_elements, textures, FETCH_ELEMENTS, SAMPLER_DESCRIPTORS,
      };
      use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
      use metal2vulkan::pipeline::IN_PLACE_COLORS;
@@ -652,16 +656,19 @@ index b364bede2fba4667870fe61de528b03e66357d6b..772e595412567384f6ca1844fb380631
      assert_eq!(
          fetch_elements(&exact_set2.vulkan12, colors, true, 0, false, false),
          0
-@@ -3345,7 +3355,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
+@@ -3345,7 +3355,10 @@ fn fetch_elements_follows_available_descriptor_headroom() {
          |v| v.max_per_stage_update_after_bind_resources -= 1,
          |v| v.max_update_after_bind_descriptors_in_all_pools -= 1,
      ];
 -    for (tp, sampled) in [(false, 3 * TEXTURES), (true, 3 * TEXTURES + PLANE_ELEMENTS)] {
-+    for (tp, sampled) in [(false, 3 * textures()), (true, 3 * textures() + plane_elements())] {
++    for (tp, sampled) in [
++        (false, 3 * textures()),
++        (true, 3 * textures() + plane_elements()),
++    ] {
          let fetched = sampled + FETCH_ELEMENTS;
          for occupancy in [false, true] {
              let mut fit = with_limits(fetched, colors);
-@@ -3365,7 +3375,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
+@@ -3365,7 +3378,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
      }
  
      // Set 3 input attachments (`IN_PLACE_COLORS`) count against fragment per-stage resources.
@@ -670,7 +677,7 @@ index b364bede2fba4667870fe61de528b03e66357d6b..772e595412567384f6ca1844fb380631
      assert_eq!(
          fetch_elements(&with_inputs.vulkan12, colors, false, 0, true, false),
          FETCH_ELEMENTS
-@@ -3383,7 +3393,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
+@@ -3383,7 +3396,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
      );
  
      let bufs = 2 * KERNEL_BUFFER_BINDINGS;

@@ -15,7 +15,7 @@ the user chooses PanVK over a working vendor driver.
    chooses PanVK explicitly). As with other drivers, the driver and reduced mode that last
    took the device are remembered for the same package, system and driver mode. The driver runs with
    `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and, at the small floor, `M2V_SMALL_FLOOR=1`
-   (512-thread compute workgroups and optional `shaderOutputLayer`;
+   (384-thread compute workgroups, 16,384 textures at once and optional `shaderOutputLayer`;
    `shaderOutputViewportIndex` is already optional in `metal2vulkan`'s floor). When PanVK
    precedes the system driver in the attempt order (explicit PanVK, or a remembered PanVK
    winner), its small-floor attempt runs before the system driver's small-floor and
@@ -35,6 +35,7 @@ the user chooses PanVK over a working vendor driver.
    honor. The attachment feedback loop extensions
    (`VK_EXT_attachment_feedback_loop_layout` and
    `VK_EXT_attachment_feedback_loop_dynamic_state`) are hidden by default for PanVK
+   except on a Mali of the Bifrost generation (below)
    (`IDROID_VULKAN_HIDE_FEEDBACK_LOOP=0` keeps them; `=1` hides them for any driver), plus any
    comma-separated names in `IDROID_VULKAN_HIDE_EXTENSIONS`. Enabled defaults take the first
    table entries so a long custom list cannot drop them; custom names fill the rest. Setting
@@ -70,6 +71,19 @@ the user chooses PanVK over a working vendor driver.
    as it takes ARM's proprietary driver's: mapped in place and flushed and invalidated by the
    shared memory's coherence tracking. Without it every import of guest memory is refused and
    copied instead.
+
+7. **Bifrost Mali, architecture 7 (`gpu/patches/panvk`):**
+   The vendor driver and upstream PanVK offer no update-after-bind descriptors there, which the
+   runtime's texture arrays need, so the small floor refused a Mali-G52. The patches add them for
+   textures, samplers, storage images and texel buffers. The hardware reads such textures and
+   samplers from the descriptor set itself, whose size it counts in 16 bits: hence the smaller
+   arrays of the small floor. The shader computes the address of storage image and texel buffer
+   elements, as the hardware's index for them has 9 bits.
+   These GPUs keep the attachment feedback loop extensions. With them hidden, Liquid Glass drew
+   magenta, red or black on a Mali-G52, changing from one frame to the next; the cause in PanVK's
+   input attachment path is not known.
+   Tested on a Redmi 14C (Helio G81-Ultra, Mali-G52 MC2, 8 GB) with macOS only: about 9 fps at
+   the login window.
 
 ## Building
 
